@@ -2,14 +2,42 @@ import { createUIMessageStream, createUIMessageStreamResponse } from 'ai';
 import connectToDatabase from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import HealthRecord from '@/models/HealthRecord';
+import PatientProfile from '@/models/PatientProfile';
 import { logAudit } from '@/lib/audit';
 import { extractVitalsFromConversation, ExtractedVitalsResult } from '@/lib/vitals-extractor';
 import { generateClinicalResponse, detectLanguage } from '@/lib/clinical-engine';
 import mongoose from 'mongoose';
 
 const OLLAMA_URL = 'http://127.0.0.1:11434';
-const OLLAMA_MODEL = 'llama3';
+const FAST_MODEL = 'llama3.2:3b';
+const BALANCED_MODEL = 'llama3';
 const CONSISTENT_NUM_CTX = 1024; // Benchmarked: 1.4-2.0s warm TTFT on i7-8750H with zero reloads
+
+let cachedTags: { models: string[]; ts: number } = { models: [], ts: 0 };
+
+async function resolveOllamaModel(mode: 'fast' | 'balanced'): Promise<string> {
+  try {
+    if (Date.now() - cachedTags.ts > 20000 || cachedTags.models.length === 0) {
+      const res = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(400) });
+      if (res.ok) {
+        const data = await res.json();
+        cachedTags = {
+          models: Array.isArray(data?.models) ? data.models.map((m: any) => String(m.name || '')) : [],
+          ts: Date.now(),
+        };
+      }
+    }
+    const list = cachedTags.models;
+    const hasFast = list.some((m) => m.startsWith(FAST_MODEL));
+    const hasBalanced = list.some((m) => m === BALANCED_MODEL || m.startsWith(`${BALANCED_MODEL}:`));
+    if (mode === 'fast' && hasFast) return FAST_MODEL;
+    if (hasBalanced) return BALANCED_MODEL;
+    if (hasFast) return FAST_MODEL;
+    return list[0] || BALANCED_MODEL;
+  } catch {
+    return BALANCED_MODEL;
+  }
+}
 
 type ChatIntent = 'greeting' | 'thanks_ack' | 'ambiguous' | 'follow_up' | 'medical';
 
@@ -154,7 +182,9 @@ async function persistExtractedHealthRecord(
 
 export async function POST(req: Request) {
   try {
-    const { messages } = await req.json();
+    const body = await req.json();
+    const messages = body?.messages;
+    const requestedMode: 'fast' | 'balanced' = body?.modelMode === 'balanced' ? 'balanced' : 'fast';
 
     const formattedMessages = (messages || []).map((m: any) => {
       let content = m.content || m.text || '';
@@ -165,7 +195,7 @@ export async function POST(req: Request) {
           .join('');
       }
       content = String(content)
-        .replace(/\[VITALS_SYNCED:\s*\{[\s\S]*?\}\]/gi, '')
+        .replace(/\[VITALS_SYNCED:[^\n]*\]/gi, '')
         .replace(/\[CATEGORY:\s*.*?\]/gi, '')
         .replace(/\[SYSTEM NOTICE:[\s\S]*?\]/gi, '')
         .trim();
@@ -190,23 +220,34 @@ export async function POST(req: Request) {
         ? persistExtractedHealthRecord(user.userId, extraction)
         : Promise.resolve(null);
 
-    // Fast bounded history read ONLY for medical/follow-up turns (never slows greetings/thanks)
+    // Fast bounded history + profile read ONLY for medical/follow-up turns (never slows greetings/thanks)
     let vitalsContext = '';
     let pastRecords: any[] = [];
+    let patientProfile: any = null;
     if (user?.userId && (intent === 'medical' || intent === 'follow_up')) {
       try {
         await Promise.race([
           (async () => {
             await connectToDatabase();
-            pastRecords = await HealthRecord.find({
-              userId: new mongoose.Types.ObjectId(user.userId),
-            })
-              .sort({ recordedAt: -1 })
-              .limit(3)
-              .lean();
+            const [recs, prof] = await Promise.all([
+              HealthRecord.find({ userId: new mongoose.Types.ObjectId(user.userId) })
+                .sort({ recordedAt: -1 })
+                .limit(3)
+                .lean(),
+              PatientProfile.findOne({ userId: new mongoose.Types.ObjectId(user.userId) }).lean(),
+            ]);
+            pastRecords = recs || [];
+            patientProfile = prof;
           })(),
           new Promise((resolve) => setTimeout(resolve, 350)),
         ]);
+
+        if (patientProfile) {
+          const pParts: string[] = [];
+          if (patientProfile.allergies?.length) pParts.push(`Allergies=${patientProfile.allergies.join(', ')}`);
+          if (patientProfile.chronicConditions?.length) pParts.push(`Conditions=${patientProfile.chronicConditions.join(', ')}`);
+          if (pParts.length > 0) vitalsContext += `\nPatient Profile: ${pParts.join('; ')}`;
+        }
 
         if (pastRecords.length > 0) {
           const hist = pastRecords
@@ -306,6 +347,9 @@ export async function POST(req: Request) {
     // Adaptive token budget with generous ceiling above the 65-word prompt limit so sentences never chop mid-word
     const numPredict = intent === 'ambiguous' ? 95 : intent === 'follow_up' ? 140 : 185;
 
+    // Resolve selected Ollama model (Fast 3B or Balanced 8B with automatic fallback)
+    const activeModel = await resolveOllamaModel(requestedMode);
+
     // Stream directly from Ollama /api/chat NDJSON for lowest possible TTFT
     let ollamaResp: Response | null = null;
     try {
@@ -319,7 +363,7 @@ export async function POST(req: Request) {
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          model: OLLAMA_MODEL,
+          model: activeModel,
           keep_alive: '30m',
           stream: true,
           messages: [{ role: 'system', content: STATIC_CLINICAL_SYSTEM_PROMPT }, ...trimmedHistory],

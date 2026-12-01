@@ -16,6 +16,7 @@ import {
   FileText,
   Pill,
   ArrowLeft,
+  FileDown,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -80,6 +81,28 @@ interface IAnalysisData {
 export default function AnalyticsPage() {
   const [data, setData] = useState<IAnalysisData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+
+  const handleOneClickDoctorPdf = async () => {
+    setDownloadingPdf(true);
+    try {
+      const res = await fetch('/api/user/export?format=pdf&type=doctor_summary');
+      if (!res.ok) throw new Error('Failed');
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `medora-doctor-summary-${new Date().toISOString().split('T')[0]}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      alert('Failed to generate Doctor Summary PDF.');
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
 
   useEffect(() => {
     fetchAnalysis();
@@ -128,10 +151,10 @@ export default function AnalyticsPage() {
       </div>
 
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <div className="min-w-0">
           <h1 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-slate-900 flex items-center gap-2.5">
-            <div className="p-2 rounded-xl bg-blue-50 border border-blue-200 text-blue-600">
+            <div className="p-2 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 shrink-0">
               <TrendingUp className="w-6 h-6" />
             </div>
             <span>Personal Health Analysis & Patterns</span>
@@ -141,15 +164,23 @@ export default function AnalyticsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+          <Button
+            onClick={handleOneClickDoctorPdf}
+            disabled={downloadingPdf}
+            className="bg-blue-600 hover:bg-blue-700 text-white text-sm gap-2 rounded-xl h-11 px-5 shadow-sm cursor-pointer whitespace-nowrap"
+          >
+            <FileDown className="w-4 h-4 shrink-0" />
+            <span>{downloadingPdf ? 'Generating PDF...' : '1-Click Doctor Summary'}</span>
+          </Button>
           <Button
             variant="outline"
             onClick={fetchAnalysis}
             disabled={loading}
-            className="border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm gap-2 rounded-xl h-11 px-5 shadow-sm cursor-pointer"
+            className="border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm gap-2 rounded-xl h-11 px-4 shadow-sm cursor-pointer whitespace-nowrap"
           >
-            <RefreshCw className={`w-4 h-4 text-blue-600 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh Analysis</span>
+            <RefreshCw className={`w-4 h-4 text-blue-600 shrink-0 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
           </Button>
         </div>
       </div>

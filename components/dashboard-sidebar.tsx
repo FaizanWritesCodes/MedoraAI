@@ -18,6 +18,8 @@ import {
   Home,
   PhoneCall,
   Mic,
+  Clock,
+  ClipboardList,
 } from 'lucide-react';
 
 const CLINICAL_NAV = [
@@ -25,6 +27,8 @@ const CLINICAL_NAV = [
   { name: 'AI Voice Assistant', href: '/assistant', icon: Mic, badge: 'Voice AI' },
   { name: 'Health Logs & Tracker', href: '/health', icon: HeartPulse, badge: 'Auto-Sync' },
   { name: 'Health Analysis', href: '/analytics', icon: TrendingUp },
+  { name: 'Med Reminders', href: '/reminders', icon: Clock },
+  { name: 'Doctor Summary', href: '/doctor-reports', icon: ClipboardList },
   { name: 'Emergency SOS', href: '/sos', icon: ShieldAlert, alert: true },
 ];
 

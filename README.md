@@ -64,11 +64,12 @@ pip3 install edge-tts
 
 ---
 
-### Step 4: Setup Ollama & Pull Llama 3
+### Step 4: Setup Ollama & Pull Models
 
-Download the `llama3` model and ensure the Ollama service is running on port `11434`:
+Download **Llama 3.2 (3B)** for fast real-time voice conversations and **Llama 3 (8B)** for balanced mode:
 
 ```bash
+ollama pull llama3.2:3b
 ollama pull llama3
 ollama serve
 ```

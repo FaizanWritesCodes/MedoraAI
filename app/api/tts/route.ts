@@ -13,6 +13,10 @@ const SAMPLE_RATE = 22050;
 const CHANNELS = 1;
 const BITS_PER_SAMPLE = 16;
 
+// Short phrase MP3 cache for instant (<10ms) repeated conversational responses
+const TTS_AUDIO_CACHE = new Map<string, { buf: Buffer; contentType: string; engine: string }>();
+const MAX_TTS_CACHE_ITEMS = 40;
+
 interface TtsStreamCallbacks {
   onChunk: (buf: Buffer) => void;
   onDone: () => void;
@@ -202,12 +206,29 @@ async function handleTtsRequest(text: string, signal: AbortSignal) {
     return NextResponse.json({ error: 'No speakable content found' }, { status: 400 });
   }
 
+  const cacheKey = `${plan.voice}:${plan.spokenText}`;
+  const cached = TTS_AUDIO_CACHE.get(cacheKey);
+  if (cached) {
+    return new NextResponse(new Uint8Array(cached.buf), {
+      status: 200,
+      headers: {
+        'Content-Type': cached.contentType,
+        'Content-Length': String(cached.buf.length),
+        'Cache-Control': 'no-store',
+        'X-Medora-TTS-Engine': `${cached.engine}-cached`,
+      },
+    });
+  }
+
   try {
     const workerStream = streamFromWorker(plan.voice, plan.spokenText, signal);
     const reader = workerStream.getReader();
     const firstChunk = await reader.read();
 
     if (!firstChunk.done && firstChunk.value && firstChunk.value.length > 0) {
+      const shouldCache = plan.spokenText.length <= 140;
+      const cacheChunks: Buffer[] = shouldCache ? [Buffer.from(firstChunk.value!)] : [];
+
       const combinedStream = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(firstChunk.value!);
@@ -216,7 +237,21 @@ async function handleTtsRequest(text: string, signal: AbortSignal) {
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                if (value) controller.enqueue(value);
+                if (value) {
+                  if (shouldCache) cacheChunks.push(Buffer.from(value));
+                  controller.enqueue(value);
+                }
+              }
+              if (shouldCache && cacheChunks.length > 0) {
+                if (TTS_AUDIO_CACHE.size >= MAX_TTS_CACHE_ITEMS) {
+                  const firstKey = TTS_AUDIO_CACHE.keys().next().value;
+                  if (firstKey) TTS_AUDIO_CACHE.delete(firstKey);
+                }
+                TTS_AUDIO_CACHE.set(cacheKey, {
+                  buf: Buffer.concat(cacheChunks),
+                  contentType: 'audio/mpeg',
+                  engine: plan.voice,
+                });
               }
               controller.close();
             } catch (err) {

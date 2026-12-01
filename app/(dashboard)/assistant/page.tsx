@@ -27,14 +27,21 @@ import {
   Sparkles,
   ArrowLeft,
   RefreshCw,
+  Zap,
+  Clock,
+  Plus,
 } from 'lucide-react';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { extractSpeakableClauses, normalizeForSpeech } from '@/lib/tts-utils';
 
 export default function AssistantPage() {
-  const { messages, sendMessage, status, error } = useChat();
+  const { messages, setMessages, sendMessage, status, error } = useChat();
   const [localInput, setLocalInput] = useState('');
   const [attachment, setAttachment] = useState<File | null>(null);
+  const [modelMode, setModelMode] = useState<'fast' | 'balanced'>('fast');
+  const [hasFastModel, setHasFastModel] = useState<boolean>(false);
+  const [addedReminders, setAddedReminders] = useState<Record<string, boolean>>({});
+  const historyLoadedRef = useRef(false);
   
   const [isListening, setIsListening] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
@@ -228,13 +235,13 @@ export default function AssistantPage() {
         messageOpts.files = [attachment];
       }
 
-      sendMessage(messageOpts);
+      sendMessage(messageOpts, { body: { modelMode } });
       setLocalInput('');
       setAttachment(null);
       spokenCountRef.current = 0;
       spokenMsgIdRef.current = null;
     },
-    [attachment, isLoading, sendMessage, stopAllSpeech]
+    [attachment, isLoading, modelMode, sendMessage, stopAllSpeech]
   );
 
   // Single-shot auto-submit when voice capture finishes cleanly
@@ -262,6 +269,79 @@ export default function AssistantPage() {
       content = m.parts.filter((p: any) => p.type === 'text').map((p: any) => p.text).join('');
     }
     return content;
+  };
+
+  // Load model availability + saved conversation history cleanly on mount
+  useEffect(() => {
+    fetch('/api/ollama-status')
+      .then((r) => r.json())
+      .then((d) => {
+        setHasFastModel(Boolean(d?.hasFastModel));
+      })
+      .catch(() => {});
+
+    if (!historyLoadedRef.current) {
+      historyLoadedRef.current = true;
+      fetch('/api/conversations')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.success && Array.isArray(d.messages) && d.messages.length > 0) {
+            setMessages((prev) => {
+              if (prev.length > 0) return prev;
+              return d.messages.map((m: any) => ({
+                id: m.id,
+                role: m.role,
+                parts: [{ type: 'text', text: m.content }],
+              }));
+            });
+          }
+        })
+        .catch(() => {});
+    }
+  }, [setMessages]);
+
+  // Persist conversation turns when assistant finishes replying
+  useEffect(() => {
+    if (status === 'ready' && messages.length > 0) {
+      const payload = messages.map((m: any) => ({
+        id: m.id,
+        role: m.role,
+        content: getMessageText(m),
+      }));
+      fetch('/api/conversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: payload }),
+      }).catch(() => {});
+    }
+  }, [status, messages]);
+
+  const handleNewChat = async () => {
+    stopAllSpeech();
+    setMessages([]);
+    spokenCountRef.current = 0;
+    spokenMsgIdRef.current = null;
+    await fetch('/api/conversations', { method: 'DELETE' }).catch(() => {});
+  };
+
+  const handleQuickAddReminder = async (medName: string, dosage?: string) => {
+    try {
+      const res = await fetch('/api/reminders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          medicineName: medName,
+          dosage: dosage || 'As directed',
+          timeSlots: ['09:00', '21:00'],
+          instructions: 'Added via 1-click from AI consultation',
+        }),
+      });
+      if (res.ok) {
+        setAddedReminders((prev) => ({ ...prev, [medName]: true }));
+      }
+    } catch {
+      // ignore
+    }
   };
 
   // Streaming Clause-by-Clause Bilingual TTS Effect
@@ -312,17 +392,51 @@ export default function AssistantPage() {
     }
 
     let vitalsData: any = null;
-    const vitalsMatches = [...cleanContent.matchAll(/\[VITALS_SYNCED:\s*(\{[\s\S]*?\})\]/gi)];
-    if (vitalsMatches.length > 0) {
-      for (let i = vitalsMatches.length - 1; i >= 0; i--) {
-        try {
-          vitalsData = JSON.parse(vitalsMatches[i][1]);
-          break;
-        } catch (e) {
-          console.error('Failed to parse vitals data:', e);
+    const tagPrefix = '[VITALS_SYNCED:';
+    let searchIdx = cleanContent.indexOf(tagPrefix);
+    while (searchIdx !== -1) {
+      const braceStart = cleanContent.indexOf('{', searchIdx + tagPrefix.length);
+      if (braceStart === -1) break;
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let braceEnd = -1;
+      for (let i = braceStart; i < cleanContent.length; i++) {
+        const ch = cleanContent[i];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\' && inStr) {
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = !inStr;
+          continue;
+        }
+        if (!inStr) {
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              braceEnd = i;
+              break;
+            }
+          }
         }
       }
-      cleanContent = cleanContent.replace(/\[VITALS_SYNCED:\s*\{[\s\S]*?\}\]/gi, '').trim();
+      if (braceEnd === -1) break;
+      const closeBracket = cleanContent.indexOf(']', braceEnd);
+      const blockEnd = closeBracket !== -1 ? closeBracket + 1 : braceEnd + 1;
+      const jsonStr = cleanContent.slice(braceStart, braceEnd + 1);
+      try {
+        vitalsData = JSON.parse(jsonStr);
+      } catch (e) {
+        console.error('Failed to parse vitals data:', e);
+      }
+      cleanContent = (cleanContent.slice(0, searchIdx) + cleanContent.slice(blockEnd)).trim();
+      searchIdx = cleanContent.indexOf(tagPrefix);
     }
 
     // Hide incomplete streaming [VITALS_SYNCED: ... tag or accidental echoed system tags
@@ -473,15 +587,50 @@ export default function AssistantPage() {
                 </div>
               )}
               {vitalsData.medications && vitalsData.medications.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 col-span-2 sm:col-span-3">
-                  <span className="text-[10px] text-slate-500 block">Medications Reported</span>
-                  <strong className="text-slate-900 text-xs sm:text-sm font-bold">
-                    {vitalsData.medicationDetails && vitalsData.medicationDetails.length > 0
+                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 col-span-2 sm:col-span-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] text-slate-500 block">Medications Reported</span>
+                    <Link href="/reminders" className="text-[10px] font-semibold text-blue-600 hover:underline">
+                      View Reminders →
+                    </Link>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(vitalsData.medicationDetails && vitalsData.medicationDetails.length > 0
                       ? vitalsData.medicationDetails
-                          .map((md: any) => (md.dosage ? `${md.name} (${md.dosage})` : md.name))
-                          .join(', ')
-                      : vitalsData.medications.join(', ')}
-                  </strong>
+                      : vitalsData.medications.map((name: string) => ({ name, dosage: undefined }))
+                    ).map((md: any, idx: number) => {
+                      const isAdded = addedReminders[md.name];
+                      return (
+                        <div key={idx} className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
+                          <strong className="text-slate-900 text-xs font-bold">
+                            {md.dosage ? `${md.name} (${md.dosage})` : md.name}
+                          </strong>
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAddReminder(md.name, md.dosage)}
+                            disabled={isAdded}
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border transition-colors cursor-pointer inline-flex items-center gap-1 ${
+                              isAdded
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                            }`}
+                          >
+                            {isAdded ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>Added</span>
+                              </>
+                            ) : (
+                              <>
+                                <Plus className="w-3 h-3" />
+                                <span>Remind</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
               {vitalsData.allergies && vitalsData.allergies.length > 0 && (
@@ -553,6 +702,24 @@ export default function AssistantPage() {
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            onClick={() => setModelMode((prev) => (prev === 'fast' ? 'balanced' : 'fast'))}
+            title={
+              hasFastModel
+                ? 'Switch between Fast (Llama 3.2 3B) and Balanced (Llama 3 8B)'
+                : 'Fast mode active (uses Llama 3.2 3B when installed, falls back cleanly to Llama 3)'
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              modelMode === 'fast'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                : 'bg-slate-100 border-slate-200 text-slate-700'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 shrink-0" />
+            <span>{modelMode === 'fast' ? (hasFastModel ? 'Fast (3B)' : 'Fast Mode') : 'Balanced (8B)'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               const next = !voiceEnabled;
               setVoiceEnabled(next);
@@ -582,6 +749,18 @@ export default function AssistantPage() {
               ? 'Mic: Hindi (हिन्दी)'
               : 'Mic: English (US)'}
           </button>
+
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleNewChat}
+              title="Start a fresh conversation"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-600 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>New Chat</span>
+            </button>
+          )}
         </div>
       </div>
 

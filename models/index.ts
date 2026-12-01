@@ -9,3 +9,4 @@ export { default as DoctorReport } from './DoctorReport';
 export { default as AuditLog } from './AuditLog';
 export { default as MedicineKnowledge } from './MedicineKnowledge';
 export { default as MedicineScan } from './MedicineScan';
+export { default as Conversation } from './Conversation';

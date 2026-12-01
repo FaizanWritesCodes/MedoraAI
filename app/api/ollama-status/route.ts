@@ -11,13 +11,23 @@ export async function GET() {
     ]);
 
     if (!tagsRes.ok) {
-      return NextResponse.json({ online: false, model: null, warm: false });
+      return NextResponse.json({
+        online: false,
+        model: null,
+        hasFastModel: false,
+        hasBalancedModel: false,
+        warm: false,
+      });
     }
 
     const tagsData = await tagsRes.json();
-    const hasLlama3 =
-      Array.isArray(tagsData?.models) &&
-      tagsData.models.some((m: any) => String(m.name || '').includes('llama3'));
+    const models: string[] = Array.isArray(tagsData?.models)
+      ? tagsData.models.map((m: any) => String(m.name || ''))
+      : [];
+
+    const hasFastModel = models.some((n) => n.startsWith('llama3.2:3b') || n.includes('3b'));
+    const hasBalancedModel = models.some((n) => n.startsWith('llama3:') || n === 'llama3');
+    const preferredModel = hasFastModel ? 'llama3.2:3b' : hasBalancedModel ? 'llama3' : models[0] || 'llama3';
 
     let isWarm = false;
     if (psRes && psRes.ok) {
@@ -25,14 +35,14 @@ export async function GET() {
       isWarm = Array.isArray(psData?.models) && psData.models.length > 0;
     }
 
-    // Background pre-warm Llama 3 with num_ctx=1024 & keep_alive=30m so first user message avoids cold load
-    if (!isWarm && hasLlama3 && Date.now() - lastWarmPing > 30000) {
+    // Silently pre-warm the preferred model at num_ctx=1024 to eliminate cold load lag
+    if (!isWarm && preferredModel && Date.now() - lastWarmPing > 30000) {
       lastWarmPing = Date.now();
       fetch(`${OLLAMA_URL}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: 'llama3',
+          model: preferredModel,
           prompt: '',
           keep_alive: '30m',
           options: { num_ctx: 1024 },
@@ -42,10 +52,18 @@ export async function GET() {
 
     return NextResponse.json({
       online: true,
-      model: hasLlama3 ? 'llama3' : tagsData?.models?.[0]?.name || 'ollama',
+      model: preferredModel,
+      hasFastModel,
+      hasBalancedModel,
       warm: isWarm,
     });
   } catch {
-    return NextResponse.json({ online: false, model: null, warm: false });
+    return NextResponse.json({
+      online: false,
+      model: null,
+      hasFastModel: false,
+      hasBalancedModel: false,
+      warm: false,
+    });
   }
 }
